@@ -56,6 +56,10 @@ export async function saveSyncState() { await db.put('kv', 'sync', state.sync); 
 // ---------- Recipes ----------
 
 export const liveRecipes = () => [...state.recipes.values()].filter((r) => !r.deleted);
+// "Хочу попробовать": recipes saved to try first, kept out of the main book.
+export const isTry = (r) => !!r && r.status === 'try';
+export const bookRecipes = () => liveRecipes().filter((r) => !isTry(r));
+export const tryRecipes = () => liveRecipes().filter(isTry).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
 export const getRecipe = (id) => { const r = state.recipes.get(id); return r && !r.deleted ? r : null; };
 
 export async function saveRecipe(r, { silent } = {}) {

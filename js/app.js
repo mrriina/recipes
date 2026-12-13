@@ -1,6 +1,6 @@
 // UI: router, screens and event handling.
 import { esc, uid, now, debounce, plural, fmtNum, fmtTime, words, norm, dayKey, mondayOf, addDays, MONTHS, WEEKDAYS, WEEKDAYS_FULL, shuffle, resizeImage } from './util.js';
-import { state, load, onChange, liveRecipes, getRecipe, saveRecipe, deleteRecipe, setPhoto, photoUrl, saveMeta, categories, categoryById, addCategory, exportAll, importAll, photoPath } from './store.js';
+import { state, load, onChange, liveRecipes, bookRecipes, tryRecipes, isTry, getRecipe, saveRecipe, deleteRecipe, setPhoto, photoUrl, saveMeta, categories, categoryById, addCategory, exportAll, importAll, photoPath } from './store.js';
 import { COLORS, DIFFICULTY, detectGroups, parseIngredients, parseSteps, stepPieces, guessTime, ingredientsInStep, SECTIONS, sectionOf, parseRecipeText, newRecipe, baseName, isPantry } from './data.js';
 import { status, onStatus, settings, isConnected, connect, disconnect, syncNow, scheduleSync, startAutoSync } from './sync.js';
 import { db } from './db.js';
@@ -40,7 +40,11 @@ const ICON = {
   upload: '<path d="M12 20V9M7 14l5-5 5 5M5 4h14"/>',
   grip: '<path d="M9 6h.01M15 6h.01M9 12h.01M15 12h.01M9 18h.01M15 18h.01" stroke-width="3"/>',
   done: '<circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/>',
-  cloud: '<path d="M7 18a5 5 0 1 1 1-9.9A6 6 0 0 1 19 10a4 4 0 0 1-1 8z"/>'
+  cloud: '<path d="M7 18a5 5 0 1 1 1-9.9A6 6 0 0 1 19 10a4 4 0 0 1-1 8z"/>',
+  bookmark: '<path d="M6 3h12v18l-6-4-6 4z"/>',
+  external: '<path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
+  thumbUp: '<path d="M7 11v9H4v-9zM7 11l4-8a2 2 0 0 1 2 2v4h5.5a2 2 0 0 1 2 2.3l-1.2 7A2 2 0 0 1 17.3 20H7"/>',
+  thumbDown: '<path d="M7 13V4H4v9zM7 13l4 8a2 2 0 0 0 2-2v-4h5.5a2 2 0 0 0 2-2.3l-1.2-7A2 2 0 0 0 17.3 4H7"/>'
 };
 const icon = (n, s = 18, extra = '') =>
   `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="${n === 'heartFill' ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" ${extra}>${ICON[n === 'heartFill' ? 'heart' : n]}</svg>`;
@@ -117,6 +121,7 @@ function render({ keepScroll } = {}) {
   else if (a === 'new') html = viewEditor(null);
   else if (a === 'cook' && b) html = viewCook(b);
   else if (a === 'fridge') html = viewFridge();
+  else if (a === 'try') html = viewTry();
   else if (a === 'random') html = viewRandom();
   else if (a === 'plan') html = viewPlan();
   else if (a === 'shop') html = viewShop();
@@ -175,13 +180,14 @@ function renderSide(r) {
   if (!el) return;
   const [a] = r.parts;
   const p = r.params;
-  const all = liveRecipes();
+  const all = bookRecipes();
   const isLib = a === 'recipes';
   const on = (cond) => (cond ? ' class="on"' : '');
   const shopLeft = state.meta.shopping.items.filter((i) => !i.done).length;
   el.innerHTML = `
   <nav class="nav">
     <a href="#/recipes"${on(isLib && !p.get('cat') && !p.get('fav'))}>${icon('book')}Все рецепты<span class="count">${all.length}</span></a>
+    <a href="#/try"${on(a === 'try')}>${icon('bookmark')}Хочу попробовать<span class="count">${tryRecipes().length || ''}</span></a>
     <a href="#/recipes?fav=1"${on(isLib && p.get('fav'))}>${icon('heart')}Избранное<span class="count">${all.filter((x) => x.favorite).length}</span></a>
     <a href="#/plan"${on(a === 'plan')}>${icon('calendar')}План на неделю</a>
     <a href="#/shop"${on(a === 'shop')}>${icon('cart')}Список покупок${shopLeft ? `<span class="count">${shopLeft}</span>` : ''}</a>
@@ -204,15 +210,32 @@ function renderTabs(r) {
   const [a] = r.parts;
   const t = (href, ic, label, cond) => `<a class="tab${cond ? ' on' : ''}" href="${href}">${icon(ic, 22)}${label}</a>`;
   $('#tabbar').innerHTML =
-    t('#/', 'home', 'Главная', !a || a === 'r' || a === 'categories' || a === 'settings') +
+    t('#/', 'home', 'Главная', !a || a === 'r' || a === 'categories' || a === 'settings' || a === 'try') +
     t('#/recipes', 'filter', 'Подбор', a === 'recipes' || a === 'fridge' || a === 'random') +
-    `<a class="tab-plus" href="#/new" aria-label="Новый рецепт">${icon('plus', 24, 'stroke-width="2.5"')}</a>` +
+    `<button class="tab-plus" data-act="add-menu" aria-label="Добавить" style="border:0">${icon('plus', 24, 'stroke-width="2.5"')}</button>` +
     t('#/plan', 'calendar', 'План', a === 'plan') +
     t('#/shop', 'cart', 'Покупки', a === 'shop');
 }
 
 // ---------- Cards ----------
+function sourceLabel(url) {
+  if (!url) return '';
+  try {
+    const h = new URL(url).hostname.replace(/^www\./, '');
+    if (h.includes('instagram')) return 'Instagram';
+    if (h.includes('tiktok')) return 'TikTok';
+    if (h.includes('youtu')) return 'YouTube';
+    if (h.includes('pinterest') || h.includes('pin.it')) return 'Pinterest';
+    if (h.includes('vk.com') || h.includes('vkvideo')) return 'VK';
+    if (h.includes('t.me')) return 'Telegram';
+    return h;
+  } catch (e) { return ''; }
+}
+const SOURCE_COLORS = { Instagram: '#C13584', TikTok: '#2A2522', YouTube: '#D93025', Pinterest: '#C8232C', VK: '#2E6FD8', Telegram: '#2A9BD6' };
+const fmtDate = (iso) => { if (!iso) return ''; const d = new Date(iso); return d.getDate() + ' ' + MONTHS[d.getMonth()]; };
+
 function card(r) {
+  if (isTry(r)) return tryCard(r);
   const c = categoryById(r.categories[0]);
   const t = recipeTone(r);
   return `<a class="card" href="#/r/${r.id}">
@@ -223,11 +246,22 @@ function card(r) {
       <div class="card-meta">${r.time ? icon('clock', 14) + fmtTime(r.time) : ''}${r.time && r.groups.length ? '<span>·</span>' : ''}${esc(r.groups.slice(0, 3).join(', '))}</div>
     </div></a>`;
 }
+function tryCard(r) {
+  const src = sourceLabel(r.source);
+  const t = tone(SOURCE_COLORS[src] || '#8C6BB1');
+  return `<a class="card" href="#/r/${r.id}">
+    <div class="thumb" style="background:${t.bg};color:${t.ink}">${r.photo ? `<img data-photo="${r.id}" alt="">` : `<span class="photo-ph">${icon(src ? 'play' : 'bookmark', 30)}${esc(src || 'Хочу попробовать')}</span>`}</div>
+    <div class="card-body">
+      <div class="card-top"><span style="color:${t.ink}">${esc(src || 'Идея')}</span><span class="muted">${fmtDate(r.createdAt)}</span></div>
+      <div class="card-title">${esc(r.title)}</div>
+      ${r.notes ? `<div class="card-meta clamp2">${esc(r.notes)}</div>` : ''}
+    </div></a>`;
+}
 const thumbMini = (r) => { const t = recipeTone(r); return `<span class="mini" style="background:${t.bg};color:${t.ink}">${r.photo ? `<img data-photo="${r.id}" alt="">` : icon('bowl', 22)}</span>`; };
 
 // ---------- Home (phone) ----------
 function pickRandom(catId) {
-  let list = liveRecipes();
+  let list = bookRecipes();
   if (catId) list = list.filter((r) => r.categories.includes(catId));
   if (!list.length) return null;
   if (list.length === 1) return list[0];
@@ -237,7 +271,7 @@ function pickRandom(catId) {
 
 function viewHome() {
   const d = new Date();
-  const all = liveRecipes();
+  const all = bookRecipes();
   if (!ui.randomId || !getRecipe(ui.randomId)) { const p = pickRandom(); ui.randomId = p ? p.id : null; }
   const pick = getRecipe(ui.randomId);
   const today = state.meta.plan.days[dayKey(d)] || {};
@@ -264,6 +298,9 @@ function viewHome() {
       const id = (today[k] || [])[0]; const rr = id && getRecipe(id); const t = mealTone(k);
       return `<a href="${rr ? '#/r/' + rr.id : '#/plan'}"><div class="k" style="color:${t.ink}">${label}</div><div class="v">${rr ? esc(rr.title) : '<span class="muted">не выбрано</span>'}</div></a>`;
     }).join('')}</div>
+    <div class="sec-head"><h2>Хочу попробовать${tryRecipes().length ? ' · ' + tryRecipes().length : ''}</h2><a href="#/try">${tryRecipes().length ? 'Все' : ''}</a></div>
+    ${tryRecipes().length ? `<div class="recent">${tryRecipes().slice(0, 8).map(card).join('')}<button class="card try-add-tile" data-act="try-add">${icon('plus', 24)}<span>Добавить</span></button></div>`
+      : `<button class="try-empty" data-act="try-add">${icon('bookmark', 22)}<span><b>Увидела рецепт в рилсе?</b><br><span class="small muted">Сохрани ссылку сюда, приготовь, а если понравится — перенеси в книгу.</span></span></button>`}
     <div class="row"><a class="btn" style="flex:1" href="#/fridge">${icon('fridge', 16)}Из холодильника</a><button class="btn" style="flex:1" data-act="paste">${icon('paste', 16)}Вставить рецепт</button></div>
     ${recent.length ? `<div class="sec-head"><h2>Недавние</h2><a href="#/recipes">Все ${all.length}</a></div><div class="recent">${recent.map(card).join('')}</div>` : ''}
   </div>`;
@@ -271,7 +308,7 @@ function viewHome() {
 
 // ---------- Library ----------
 function filteredRecipes(params) {
-  let list = liveRecipes();
+  let list = bookRecipes();
   const cat = params.get('cat');
   if (cat) list = list.filter((r) => r.categories.includes(cat));
   if (params.get('fav')) list = list.filter((r) => r.favorite);
@@ -340,7 +377,7 @@ function renderLibraryResults() {
   const params = route().params;
   const list = filteredRecipes(params);
   const any = ui.q || ui.inc.size || ui.exc.size || ui.tags.size;
-  const total = liveRecipes().length;
+  const total = bookRecipes().length;
   const parts = [...ui.inc, ...[...ui.exc].map((g) => 'без ' + g.toLowerCase()), ...ui.tags];
   $('#lib-count').textContent = (any ? 'Найдено: ' : '') + recipesWord(list.length) + (parts.length ? ' · ' + parts.join(' + ') : '');
   if (!list.length) {
@@ -373,15 +410,23 @@ function viewRecipe(id) {
   const f = s / (r.servings || 2);
   const checked = ui.checked[id] || new Set();
   const cats = r.categories.map(categoryById).filter(Boolean);
+  const trying = isTry(r);
+  const src = sourceLabel(r.source);
+  const banner = trying ? `<div class="try-banner">
+      <div class="try-banner-text">${icon('bookmark', 20)}<div><b>Ещё не пробовала</b><div class="small">Сохранено ${fmtDate(r.createdAt)}${src ? ' · ' + esc(src) : ''}. Приготовь и реши, оставлять ли в книге.</div></div></div>
+      <div class="row">${r.source ? `<a class="btn" href="${esc(r.source)}" target="_blank" rel="noopener">${icon('external', 16)}Смотреть${src ? ' в ' + esc(src) : ''}</a>` : ''}
+      <button class="btn btn-primary" data-act="try-like" data-id="${id}">${icon('thumbUp', 16)}Понравилось — в книгу</button>
+      <button class="btn" data-act="try-dislike" data-id="${id}">${icon('thumbDown', 16)}Не понравилось</button></div></div>` : '';
   return `<div class="page">
     <div class="row desk-only">
-      <a href="#/recipes${cats[0] ? '?cat=' + cats[0].id : ''}" class="back">${icon('left', 16)}${cats[0] ? esc(cats[0].name) : 'Все рецепты'}</a>
+      ${trying ? `<a href="#/try" class="back">${icon('left', 16)}Хочу попробовать</a>` : `<a href="#/recipes${cats[0] ? '?cat=' + cats[0].id : ''}" class="back">${icon('left', 16)}${cats[0] ? esc(cats[0].name) : 'Все рецепты'}</a>`}
       <span class="spacer"></span>
       <button class="icon-btn" data-act="fav" data-id="${id}" aria-label="${r.favorite ? 'Убрать из избранного' : 'В избранное'}" style="color:var(--accent)">${icon(r.favorite ? 'heartFill' : 'heart')}</button>
       <button class="btn" data-act="plan-add" data-id="${id}">${icon('calendar', 16)}В план</button>
       <a class="btn" href="#/r/${id}/edit">${icon('pencil', 16)}Изменить</a>
       <a class="btn btn-primary" href="#/cook/${id}">${icon('play', 16)}Начать готовить</a>
     </div>
+    <div class="desk-only">${banner}</div>
     <div class="r-hero">
       <div class="r-photo" style="background:${t.bg};color:${t.ink}">
         <div class="r-top"><a href="#/" data-act="back" class="icon-btn" aria-label="Назад">${icon('left', 20)}</a>
@@ -399,7 +444,8 @@ function viewRecipe(id) {
           <div class="stat"><div class="k">Готовила</div><div class="v">${r.cooked ? r.cooked + ' ' + plural(r.cooked, ['раз', 'раза', 'раз']) : 'ещё нет'}</div></div>
           <div class="stat"><div class="k">Оценка</div><div class="stars">${[1, 2, 3, 4, 5].map((n) => `<button class="${n <= (r.rating || 0) ? 'on' : ''}" data-act="rate" data-id="${id}" data-n="${n}" aria-label="${n} из 5">★</button>`).join('')}</div></div>
         </div>
-        ${r.source ? `<div class="small"><a href="${esc(r.source)}" target="_blank" rel="noopener">Источник рецепта ↗</a></div>` : ''}
+        ${r.source && !trying ? `<div class="small"><a href="${esc(r.source)}" target="_blank" rel="noopener">Источник рецепта${src ? ' · ' + esc(src) : ''} ↗</a></div>` : ''}
+        <div class="mob-only">${banner}</div>
       </div>
     </div>
     <div class="r-body">
@@ -408,7 +454,7 @@ function viewRecipe(id) {
           <h2>Ингредиенты</h2>
           <div class="stepper"><button data-act="serv" data-id="${id}" data-d="-1" aria-label="Меньше порций">−</button><span>${s} ${plural(s, ['порция', 'порции', 'порций'])}</span><button data-act="serv" data-id="${id}" data-d="1" aria-label="Больше порций">+</button></div>
         </div>
-        <div>${r.ingredients.length ? r.ingredients.map((i, k) => `<button class="ing${checked.has(k) ? ' done' : ''}" data-act="ing" data-id="${id}" data-k="${k}"><span class="box">${checked.has(k) ? icon('check', 13, 'stroke-width="3"') : ''}</span><span class="name">${esc(ingName(i))}</span><span class="amt">${esc(ingAmount(i, f))}</span></button>`).join('') : '<p class="muted small">Ингредиенты не указаны</p>'}</div>
+        <div>${!r.ingredients.length && trying ? `<p class="muted small" style="margin:0">Ингредиентов пока нет — можно дописать, нажав «Изменить».</p>` : ''}${r.ingredients.length ? r.ingredients.map((i, k) => `<button class="ing${checked.has(k) ? ' done' : ''}" data-act="ing" data-id="${id}" data-k="${k}"><span class="box">${checked.has(k) ? icon('check', 13, 'stroke-width="3"') : ''}</span><span class="name">${esc(ingName(i))}</span><span class="amt">${esc(ingAmount(i, f))}</span></button>`).join('') : trying ? '' : '<p class="muted small">Ингредиенты не указаны</p>'}</div>
         ${r.ingredients.length ? `<button class="btn" data-act="to-shop" data-id="${id}">${icon('cart', 16)}В список покупок</button>` : ''}
       </section>
       <section class="steps">
@@ -438,7 +484,7 @@ function draftFrom(r) {
     id: r.id, isNew: !r.createdAt, title: r.title, categories: r.categories.slice(), groups: r.groups.slice(), tags: r.tags.slice(),
     removedGroups: [], time: r.time || '', servings: r.servings || 2, difficulty: r.difficulty || 'Легко', source: r.source || '',
     ingredientsText: r.ingredients.map((i) => i.text).join('\n'), stepsText: r.steps.join('\n'), notes: r.notes || '',
-    hasPhoto: !!r.photo, photoBlob: null, photoPreview: null, removePhoto: false
+    hasPhoto: !!r.photo, photoBlob: null, photoPreview: null, removePhoto: false, isTry: r.status === 'try'
   };
 }
 
@@ -449,6 +495,7 @@ function viewEditor(id) {
     if (id) { const r = getRecipe(id); if (!r) return viewRecipe(id); base = JSON.parse(JSON.stringify(r)); } else {
       base = newRecipe();
       if (params.get('cat')) base.categories = [params.get('cat')];
+      if (params.get('try')) base.status = 'try';
       if (ui.pasted) {
         Object.assign(base, { title: ui.pasted.title, notes: ui.pasted.notes, source: ui.pasted.source || '' });
         base.ingredients = parseIngredients(ui.pasted.ingredientsText);
@@ -483,6 +530,9 @@ function viewEditor(id) {
           </div>
           <div class="field"><span class="label">Главные ингредиенты <span style="font-weight:500">· определяются сами по списку ингредиентов</span></span>
             <div class="chips" id="d-groups">${groupChipsHtml()}</div>
+          </div>
+          <div class="field"><span class="label">Статус</span>
+            <div class="chips"><button class="chip${d.isTry ? '' : ' on'}" data-act="d-try" data-v="0">${icon('book', 14)}В книге рецептов</button><button class="chip${d.isTry ? ' on' : ''}" data-act="d-try" data-v="1">${icon('bookmark', 14)}Хочу попробовать</button></div>
           </div>
           <div class="field"><span class="label">Особое</span>
             <div class="chips">${state.meta.tags.items.map((t) => `<button class="chip${d.tags.includes(t) ? ' on' : ''}" data-act="d-tag" data-v="${esc(t)}">${esc(t)}</button>`).join('')}</div>
@@ -543,6 +593,7 @@ async function saveDraft() {
     ingredients: parseIngredients(d.ingredientsText), steps: parseSteps(d.stepsText)
   });
   r.time = parseInt(d.time, 10) || 0;
+  if (d.isTry) r.status = 'try'; else delete r.status;
   if (d.photoBlob) { await setPhoto(r.id, d.photoBlob); r.photo = now(); }
   else if (d.removePhoto && r.photo) { await setPhoto(r.id, null); r.photo = null; }
   await saveRecipe(r);
@@ -632,7 +683,7 @@ setInterval(() => { if (timers.length) renderTimers(); }, 1000);
 // ---------- Fridge ----------
 function fridgeProducts() {
   const count = new Map();
-  for (const r of liveRecipes()) for (const i of r.ingredients) {
+  for (const r of bookRecipes()) for (const i of r.ingredients) {
     if (isPantry(i.name)) continue;
     const n = baseName(i.name);
     if (n.length < 2) continue;
@@ -649,7 +700,7 @@ function sameProduct(a, b) {
 function viewFridge() {
   const products = fridgeProducts();
   const have = [...ui.have];
-  const results = liveRecipes().map((r) => {
+  const results = bookRecipes().map((r) => {
     const need = r.ingredients.filter((i) => !isPantry(i.name));
     const miss = need.filter((i) => !have.some((h) => sameProduct(h, baseName(i.name))));
     return { r, total: need.length, got: need.length - miss.length, miss };
@@ -689,7 +740,7 @@ function viewRandom() {
   </div>`;
 }
 function spin() {
-  const list = liveRecipes().filter((r) => !ui.randomCat || r.categories.includes(ui.randomCat));
+  const list = bookRecipes().filter((r) => !ui.randomCat || r.categories.includes(ui.randomCat));
   if (list.length < 2) { render({ keepScroll: true }); return; }
   const box = $('#roulette'), name = $('#roulette-name');
   box.classList.add('spin');
@@ -748,7 +799,7 @@ function viewPlan() {
     <div class="metric-row">
       <div class="metric"><div class="k">Запланировано</div><div class="v">${count} ${plural(count, ['блюдо', 'блюда', 'блюд'])}</div></div>
       <div class="metric"><div class="k">Постных дней</div><div class="v">${lent} из 7</div></div>
-      <div class="metric"><div class="k">Всего рецептов в книге</div><div class="v">${liveRecipes().length}</div></div>
+      <div class="metric"><div class="k">Всего рецептов в книге</div><div class="v">${bookRecipes().length}</div></div>
     </div>
   </div>`;
 }
@@ -764,7 +815,7 @@ function openPlanPicker(key, meal) {
     if (w.length) l = l.filter((r) => { const h = words(r.title + ' ' + r.ingredients.map((i) => i.name).join(' ')); return w.every((x) => h.some((y) => y.startsWith(x))); });
     return l.sort((a, b) => a.title.localeCompare(b.title, 'ru'));
   };
-  const body = () => { const l = list(); return l.length ? l.map((r) => `<button class="pick" data-act="plan-choose" data-id="${r.id}">${thumbMini(r)}<span style="flex:1">${esc(r.title)}</span><span class="small muted">${r.time ? fmtTime(r.time) : ''}</span></button>`).join('') : '<p class="muted">Ничего не найдено</p>'; };
+  const body = () => { const l = list(); return l.length ? l.map((r) => `<button class="pick" data-act="plan-choose" data-id="${r.id}">${thumbMini(r)}<span style="flex:1">${esc(r.title)}${isTry(r) ? ' <span class="pill" style="background:var(--accent-tint);color:var(--accent-ink)">попробовать</span>' : ''}</span><span class="small muted">${r.time ? fmtTime(r.time) : ''}</span></button>`).join('') : '<p class="muted">Ничего не найдено</p>'; };
   const d = new Date(key + 'T12:00');
   openModal(`<div class="modal-h"><h2>${MEALS.find((x) => x[0] === meal)[1]}, ${d.getDate()} ${MONTHS[d.getMonth()]}</h2><button class="icon-btn plain" data-act="modal-close" aria-label="Закрыть">${icon('x')}</button></div>
     <div class="modal-b"><label class="search">${icon('search')}<input type="search" placeholder="Найти рецепт" id="pick-q"></label>
@@ -848,7 +899,7 @@ function viewShop() {
 // ---------- Categories ----------
 function viewCategories() {
   const cats = categories();
-  const all = liveRecipes();
+  const all = bookRecipes();
   return `<div class="page" style="max-width:760px">
     <div class="head"><div class="title"><a class="back" href="#/" data-act="back">${icon('left', 16)}Назад</a><h1 style="margin-top:6px">Категории</h1><p>Переименуй, поменяй цвет и порядок стрелками. Рецепты из удалённой категории останутся в книге.</p></div>
       <button class="btn btn-primary" data-act="new-category">${icon('plus', 16)}Новая категория</button></div>
@@ -926,7 +977,7 @@ function viewSettings() {
       <div class="row"><button class="btn" data-act="export">${icon('download', 16)}Скачать копию</button>
         <label class="btn">${icon('upload', 16)}Загрузить из файла<input type="file" accept="application/json,.json" data-act-change="import" class="sr-only"></label></div>
     </section>
-    <p class="small muted" style="text-align:center">Мои рецепты · ${liveRecipes().length} ${plural(liveRecipes().length, ['рецепт', 'рецепта', 'рецептов'])} · данные на устройстве и в твоём GitHub</p>
+    <p class="small muted" style="text-align:center">Мои рецепты · ${bookRecipes().length} ${plural(bookRecipes().length, ['рецепт', 'рецепта', 'рецептов'])} · данные на устройстве и в твоём GitHub</p>
   </div>`;
 }
 function applyTheme() {
@@ -934,6 +985,78 @@ function applyTheme() {
   if (t === 'auto') document.documentElement.removeAttribute('data-theme'); else document.documentElement.setAttribute('data-theme', t);
   const meta = $('meta[name="theme-color"]');
   if (meta) meta.setAttribute('content', isDark() ? '#1A1715' : '#F7F4EF');
+}
+
+// ---------- Want to try ----------
+function viewTry() {
+  const list = tryRecipes();
+  const howto = `<ol class="howto"><li>В Instagram открой рилс → «Поделиться» → <b>«Копировать ссылку»</b>. Можно скопировать и описание под рилсом — ингредиенты подхватятся сами.</li>
+    <li>Здесь нажми <b>«Добавить»</b> → <b>«Вставить из буфера»</b>.</li>
+    <li>Приготовь, а потом нажми <b>«Понравилось — в книгу»</b> или <b>«Не понравилось»</b>.</li></ol>`;
+  return `<div class="page">
+    <div class="head"><div class="title"><a class="back mob-only" href="#/">${icon('left', 16)}Главная</a><h1>Хочу попробовать</h1><p>Рецепты из рилсов и видео, которые ещё не готовила. Понравилось — переноси в книгу одной кнопкой.</p></div>
+      <button class="btn btn-primary" data-act="try-add">${icon('plus', 16, 'stroke-width="2.5"')}Добавить</button></div>
+    ${list.length ? `<div class="grid">${list.map((r) => `<div class="try-item">${tryCard(r)}<div class="try-actions">
+        ${r.source ? `<a class="icon-btn" href="${esc(r.source)}" target="_blank" rel="noopener" aria-label="Смотреть видео">${icon('external', 16)}</a>` : ''}
+        <button class="btn btn-sm" data-act="try-like" data-id="${r.id}">${icon('thumbUp', 15)}В книгу</button>
+        <button class="icon-btn" data-act="try-dislike" data-id="${r.id}" aria-label="Не понравилось">${icon('thumbDown', 16)}</button></div></div>`).join('')}</div>
+      <details class="card-sec"><summary class="small" style="cursor:pointer;font-weight:700">Как сохранить рилс из Instagram</summary>${howto}</details>`
+      : `<div class="empty" style="align-items:stretch;text-align:left"><h2 style="text-align:center">Сохраняй рецепты, которые хочешь попробовать</h2>${howto}<button class="btn btn-primary" data-act="try-add" style="align-self:center">${icon('plus', 16)}Добавить первый</button></div>`}
+  </div>`;
+}
+
+function openTryAdd() {
+  ui.tryDraft = { photoBlob: null };
+  openModal(`<div class="modal-h"><h2>Хочу попробовать</h2><button class="icon-btn plain" data-act="modal-close" aria-label="Закрыть">${icon('x')}</button></div>
+    <div class="modal-b">
+      <button class="btn" data-act="try-clip">${icon('paste', 16)}Вставить из буфера</button>
+      <div class="field"><label for="try-url">Ссылка на рилс, видео или пост</label><input id="try-url" class="input" type="url" inputmode="url" placeholder="https://www.instagram.com/reel/…" autocomplete="off"></div>
+      <div class="field"><label for="try-title">Название</label><input id="try-title" class="input" placeholder="Например, паста с креветками"></div>
+      <div class="field"><label for="try-note">Заметка или описание рецепта</label><textarea id="try-note" class="textarea" style="min-height:100px" placeholder="Что запомнить: продукты, время. Можно вставить описание из-под рилса"></textarea></div>
+      <label class="photo-pick" style="height:120px" id="try-photo-box"><span class="photo-ph">${icon('image', 24)}Скриншот или фото (необязательно)</span><input type="file" accept="image/*" data-act-change="try-photo" aria-label="Выбрать фото"></label>
+    </div>
+    <div class="modal-f"><button class="btn" data-act="try-more">Сохранить и дописать</button><button class="btn btn-primary" data-act="try-save">Сохранить</button></div>`);
+}
+
+function fillTryFromText(text) {
+  text = String(text || '').trim();
+  if (!text) { toast('Буфер пустой — сначала скопируй ссылку'); return; }
+  const m = text.match(/https?:\/\/[^\s]+/);
+  if (m) $('#try-url').value = m[0];
+  const rest = text.replace(m ? m[0] : '', '').trim();
+  if (rest) {
+    const note = $('#try-note');
+    note.value = note.value ? note.value + '\n' + rest : rest;
+    const first = rest.split('\n')[0].replace(/[#@][^\s]+/g, '').trim();
+    if (!$('#try-title').value && first.length > 2 && first.length < 60) $('#try-title').value = first;
+  }
+  toast(m ? 'Ссылка вставлена' : 'Текст вставлен');
+}
+
+async function saveTry(more) {
+  const url = $('#try-url').value.trim(), title = $('#try-title').value.trim(), note = $('#try-note').value.trim();
+  if (!url && !title && !note) { toast('Вставь ссылку или напиши название'); return; }
+  const r = newRecipe();
+  r.status = 'try';
+  r.source = url;
+  const src = sourceLabel(url);
+  r.title = title || (src ? 'Рецепт из ' + src : 'Идея рецепта') + ' · ' + fmtDate(now());
+  // A copied caption often holds the whole recipe: pick out ingredients and steps.
+  let body = note.split('\n').filter((l) => !/^\s*([#@][^\s]+\s*)+$/.test(l));
+  if (body.length && title && body[0].replace(/[#@][^\s]+/g, '').trim() === title) body = body.slice(1);
+  body = body.join('\n').trim();
+  const parsed = parseRecipeText('-\n' + body);
+  const ings = parseIngredients(parsed.ingredientsText);
+  if (ings.filter((i) => i.qty != null).length >= 2) {
+    r.ingredients = ings;
+    r.steps = parseSteps(parsed.stepsText);
+    r.notes = parsed.notes;
+    r.groups = detectGroups(ings, state.meta.groups.items);
+  } else r.notes = body;
+  if (ui.tryDraft && ui.tryDraft.photoBlob) { await setPhoto(r.id, ui.tryDraft.photoBlob); r.photo = now(); }
+  await saveRecipe(r);
+  closeModal();
+  if (more) { ui.draft = null; go('#/r/' + r.id + '/edit'); } else toast('Сохранено в «Хочу попробовать»');
 }
 
 // ---------- Paste ----------
@@ -947,12 +1070,42 @@ function openPaste() {
 
 // ---------- Event handling ----------
 const actions = {
-  'go': (el) => go(el.dataset.href),
+  'go': (el) => { if (location.hash === el.dataset.href) closeModal(); else go(el.dataset.href); },
   'back': (el, e) => { e.preventDefault(); if (ui.navCount > 0) history.back(); else go(el.getAttribute('href')); },
   'modal-bg': (el, e) => { if (e.target === el) closeModal(); },
   'modal-close': () => closeModal(),
   'modal-ok': () => closeModal(true),
   'paste': () => openPaste(),
+  'add-menu': () => openModal(`<div class="modal-h"><h2>Добавить</h2><button class="icon-btn plain" data-act="modal-close" aria-label="Закрыть">${icon('x')}</button></div>
+    <div class="modal-b" style="gap:4px">
+      <button class="pick" data-act="try-add"><span class="mini" style="background:var(--accent-tint);color:var(--accent-ink)">${icon('bookmark', 22)}</span><span style="flex:1">Хочу попробовать<span class="small muted" style="display:block;font-weight:500">Ссылка на рилс, видео или пост</span></span></button>
+      <button class="pick" data-act="go" data-href="#/new"><span class="mini" style="background:var(--ok-tint);color:var(--ok-ink)">${icon('book', 22)}</span><span style="flex:1">Новый рецепт в книгу<span class="small muted" style="display:block;font-weight:500">Проверенный рецепт</span></span></button>
+      <button class="pick" data-act="paste"><span class="mini" style="background:var(--surface-2)">${icon('paste', 22)}</span><span style="flex:1">Вставить текст рецепта<span class="small muted" style="display:block;font-weight:500">Скопированный с сайта или из описания</span></span></button>
+    </div>`),
+  'try-add': () => openTryAdd(),
+  'try-clip': async () => {
+    try {
+      const text = await navigator.clipboard.readText();
+      fillTryFromText(text);
+    } catch (e) { toast('Не удалось прочитать буфер — вставь ссылку вручную', 3000); $('#try-url').focus(); }
+  },
+  'try-save': () => saveTry(false),
+  'try-more': () => saveTry(true),
+  'try-like': async (el) => {
+    const r = getRecipe(el.dataset.id);
+    delete r.status;
+    r.cooked = (r.cooked || 0) + 1; r.lastCooked = now();
+    await saveRecipe(r, { silent: true });
+    ui.draft = null;
+    toast('Рецепт теперь в книге! Выбери категорию и проверь ингредиенты', 3500);
+    go('#/r/' + r.id + '/edit');
+  },
+  'try-dislike': async (el) => {
+    const r = getRecipe(el.dataset.id);
+    if (!(await confirmBox('Не понравилось?', `«${r.title}» удалится из списка «Хочу попробовать».`, 'Удалить'))) return;
+    await deleteRecipe(r.id); toast('Удалено'); go('#/try');
+  },
+  'd-try': (el) => { ui.draft.isTry = el.dataset.v === '1'; $$('[data-act="d-try"]').forEach((b) => b.classList.toggle('on', b === el)); },
   'paste-go': () => {
     const text = $('#paste-text').value;
     if (!text.trim()) { toast('Вставь текст рецепта'); return; }
@@ -1047,7 +1200,7 @@ const actions = {
       const key = dayKey(d); const p = planDay(key);
       for (const [m, , catId] of MEALS) {
         if ((p[m] || []).length) continue;
-        let pool = liveRecipes().filter((r) => r.categories.includes(catId) || (m === 'l' && r.categories.includes('soups')));
+        let pool = bookRecipes().filter((r) => r.categories.includes(catId) || (m === 'l' && r.categories.includes('soups')));
         if (!pool.length) continue;
         const usedThisWeek = new Set(weekDays().flatMap((x) => { const pp = planDay(dayKey(x)); return [...pp.b, ...pp.l, ...pp.d]; }));
         const fresh = pool.filter((r) => !usedThisWeek.has(r.id));
@@ -1092,7 +1245,7 @@ const actions = {
   },
   'cat-delete': async (el) => {
     const c = categoryById(el.dataset.id);
-    const n = liveRecipes().filter((r) => r.categories.includes(c.id)).length;
+    const n = bookRecipes().filter((r) => r.categories.includes(c.id)).length;
     if (!(await confirmBox('Удалить категорию «' + c.name + '»?', n ? `В ней ${recipesWord(n)}. Они останутся в книге, просто без этой категории.` : 'Категория пустая.'))) return;
     state.meta.categories.items = state.meta.categories.items.filter((x) => x.id !== c.id);
     for (const r of liveRecipes()) if (r.categories.includes(c.id)) { r.categories = r.categories.filter((x) => x !== c.id); await saveRecipe(r, { silent: true }); }
@@ -1114,6 +1267,20 @@ const actions = {
 };
 
 const changeActions = {
+  'try-photo': async (el) => {
+    const file = el.files && el.files[0];
+    if (!file) return;
+    try {
+      const blob = await resizeImage(file);
+      ui.tryDraft.photoBlob = blob;
+      const box = $('#try-photo-box');
+      const old = box.querySelector('img, .photo-ph');
+      if (old) old.remove();
+      const img = document.createElement('img');
+      img.src = URL.createObjectURL(blob);
+      box.prepend(img);
+    } catch (e) { toast('Не получилось открыть это фото'); }
+  },
   'sort': (el) => { ui.sort = el.value; localStorage.setItem('rb.sort', ui.sort); renderLibraryResults(); },
   'photo': async (el) => {
     const file = el.files && el.files[0];

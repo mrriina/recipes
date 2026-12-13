@@ -1,6 +1,6 @@
 // Offline support. App files: network first (so updates arrive), cache as fallback.
 // Fonts: cache first. GitHub API calls are never cached.
-const CACHE = 'recipes-v1';
+const CACHE = 'recipes-v2';
 const APP = ['./', 'index.html', 'css/app.css', 'js/app.js', 'js/util.js', 'js/db.js', 'js/data.js', 'js/store.js', 'js/sync.js', 'manifest.webmanifest', 'icons/apple-touch-icon.png', 'icons/icon-192.png'];
 
 self.addEventListener('install', (e) => {
