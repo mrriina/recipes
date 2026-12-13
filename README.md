@@ -19,4 +19,4 @@
 - `js/data.js` — разбор ингредиентов, таймеры, автоопределение групп
 - `js/store.js`, `js/db.js` — хранение на устройстве (IndexedDB)
 - `js/sync.js` — синхронизация с GitHub
-- `sw.js`, `manifest.webmanifest`, `icons/` — работа офлайн и установка как приложение
+- `sw.js`, `manifest.webmanifest`, `icons/` — работа офлайн и установка как приложение 
